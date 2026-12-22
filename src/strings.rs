@@ -366,10 +366,10 @@ pub static TABLE: &[[&str; 4]] = &[
         "システムやウィンドウ管理で使われるキーのため指定できません",
     ],
     [
-        "프로그램에서 고정으로 쓰는 키입니다 (Esc 돌아가기 · Tab 이동 · F2 편집 화면)",
-        "The program keeps this key for itself (Esc back · Tab move · F2 editor)",
-        "此按键由程序固定使用（Esc 返回 · Tab 移动 · F2 编辑界面）",
-        "このキーはプログラムが固定で使います（Esc 戻る · Tab 移動 · F2 編集画面）",
+        "프로그램에서 고정으로 쓰는 키입니다 (Esc 돌아가기 · Tab 이동 · F2 / S 편집 화면)",
+        "The program keeps this key for itself (Esc back · Tab move · F2 / S editor)",
+        "此按键由程序固定使用（Esc 返回 · Tab 移动 · F2 / S 编辑界面）",
+        "このキーはプログラムが固定で使います（Esc 戻る · Tab 移動 · F2 / S 編集画面）",
     ],
     [
         "복사 · 붙여넣기 · 실행 취소에 쓰는 조합이라 지정할 수 없습니다",

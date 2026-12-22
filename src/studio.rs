@@ -21,8 +21,11 @@ use serde::{Deserialize, Serialize};
 use shortcuts::{Action, Assign, Recorded, Shortcuts};
 use std::{
     collections::HashMap,
+    future::Future,
     path::{Path, PathBuf},
-    sync::mpsc::Receiver,
+    pin::Pin,
+    sync::{mpsc::Receiver, Arc},
+    task::{Poll, Wake},
     time::{Duration, Instant},
 };
 pub(crate) const BG: Color32 = Color32::from_rgb(15, 19, 25);
@@ -46,6 +49,7 @@ const CONTROLS_FADE: f32 = 0.3; // style.css #controls transition: opacity 0.3s
 const CONTROL_BUTTON: f32 = 40.0; // style.css button min-height 40px
 const CONTROL_BUTTON_FLOATING: f32 = 28.0; // style.css body.overlay #controls button 28px
 const GRIP: f32 = 24.0; // style.css #resize-handle 24px
+const ANSWER_POLL: f64 = 0.5; // an open file dialog is looked at this often, besides when it says it is done
 const TOPMOST_EVERY: f64 = 1.0; // the floating timer is put back in front every 1000 ms
 const DRAG_PX: f32 = 5.0; // gesture.js DRAG_PX: a press that moves 5 px is a drag, not a click
 const ZOOM_STEP: f32 = 1.1; // app.js wheel: Ctrl+wheel scales the window by 1.1
@@ -312,6 +316,8 @@ struct Studio {
     hit_region: Option<Vec<win::HitShape>>,
     /// The 설치 파일 만들기 window, while it is open.
     packer: Option<Packer>,
+    /// The file dialog that is open; there is one at a time.
+    asking: Option<Asking>,
     /// One more font is loaded for characters the language's own fonts lack; `font_text` is the text last looked at.
     wide_fonts: bool,
     font_text: String,
@@ -323,6 +329,31 @@ struct Studio {
     settle_until: u32,
     /// macOS: where the pointer was last found over the floating timer (`raw_input_hook`).
     pointer_at: Option<(i32, i32)>,
+}
+/// What a file is asked for, and so what is done with the one chosen.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Wanted {
+    /// The picture of a slot (0 the background, 1 and 2 the logos).
+    Picture(usize),
+    Sound,
+    /// Where the setup file goes, and whether the settings go into it.
+    SetupFile {
+        with_settings: bool,
+    },
+}
+/// A file dialog. It runs beside the program and not in the middle of a frame: every window, the
+/// output screens too, is drawn by the one thread, and a dialog that held it up would stop them all.
+struct Asking {
+    wanted: Wanted,
+    /// `None` until the dialog is opened, at the end of the frame that asked for it.
+    answer: Option<Pin<Box<dyn Future<Output = Option<PathBuf>>>>>,
+}
+/// Draws the window again once a file dialog has its answer.
+struct Redraw(Context);
+impl Wake for Redraw {
+    fn wake(self: Arc<Self>) {
+        self.0.request_repaint_of(ViewportId::ROOT);
+    }
 }
 /// The 설치 파일 만들기 window: whether the settings go along, and how the last try ended.
 struct Packer {
@@ -581,6 +612,7 @@ impl Studio {
             digit_failed: false,
             hit_region: None,
             packer: None,
+            asking: None,
             wide_fonts: false,
             font_text: String::new(),
             panel_end: false,
@@ -703,6 +735,9 @@ impl Studio {
                 wait = wait.min(CONTROLS_IDLE - idle);
             }
         }
+        if self.asking.is_some() {
+            wait = wait.min(ANSWER_POLL); // (should the dialog close just as it is being asked, and not be heard)
+        }
         if let Some(since) = self.dirty_since {
             wait = wait.min(SAVE_AFTER.as_secs_f64() - since.elapsed().as_secs_f64());
         }
@@ -755,35 +790,102 @@ impl Studio {
             self.reload_image(ctx, slot);
         }
     }
+    fn ask(&mut self, wanted: Wanted) {
+        self.asking.get_or_insert(Asking { wanted, answer: None });
+    }
+    /// Opens the file dialog that was asked for, over the window it belongs to.
+    fn open_dialog(&mut self, frame: &eframe::Frame) {
+        let Some(asking) = self.asking.as_mut().filter(|a| a.answer.is_none()) else { return };
+        let dialog = rfd::AsyncFileDialog::new().set_parent(frame);
+        // (The dialog opens here; the future only waits for its answer.)
+        asking.answer = Some(match asking.wanted {
+            Wanted::Picture(_) => {
+                let open = dialog.set_title(t("사용할 이미지 선택")).add_filter(t("이미지"), &["png", "jpg", "jpeg", "webp", "bmp"]).pick_file();
+                Box::pin(async { open.await.map(|f| f.path().to_path_buf()) })
+            }
+            Wanted::Sound => {
+                let open = dialog.add_filter(t("오디오"), &["wav", "mp3"]).pick_file();
+                Box::pin(async { open.await.map(|f| f.path().to_path_buf()) })
+            }
+            Wanted::SetupFile { .. } => {
+                let open =
+                    dialog.set_title(t("설치 파일을 저장할 곳")).set_file_name(setup::SETUP_NAME).add_filter(t("설치 파일"), &["exe"]).save_file();
+                Box::pin(async { open.await.map(|f| f.path().to_path_buf()) })
+            }
+        });
+    }
+    /// Takes the answer of the open file dialog, if it has one by now.
+    fn take_answer(&mut self, ctx: &Context) {
+        let Some(answer) = self.asking.as_mut().and_then(|a| a.answer.as_mut()) else { return };
+        let waker = Arc::new(Redraw(ctx.clone())).into();
+        let Poll::Ready(chosen) = answer.as_mut().poll(&mut std::task::Context::from_waker(&waker)) else { return };
+        let wanted = self.asking.take().map(|a| a.wanted);
+        if let (Some(wanted), Some(path)) = (wanted, chosen) {
+            match wanted {
+                Wanted::Picture(slot) => self.use_image(ctx, slot, &path),
+                Wanted::Sound => self.use_sound(&path),
+                Wanted::SetupFile { with_settings } => self.make_setup(path, with_settings),
+            }
+        }
+        // (This frame is already drawn: once more, with the answer in it.)
+        ctx.request_repaint();
+    }
     /// A picture the person chose: made no larger than its slot needs, saved as PNG in `assets`, and
     /// shown from what is in memory (the other pictures are not read again).
-    fn pick_image(&mut self, ctx: &Context, slot: usize) {
-        if let Some(p) =
-            rfd::FileDialog::new().set_title(t("사용할 이미지 선택")).add_filter(t("이미지"), &["png", "jpg", "jpeg", "webp", "bmp"]).pick_file()
-        {
-            match load_image(&p) {
-                Ok(im) => {
-                    let im = fit_within(im, side_for(slot));
-                    let name = format!("assets/{}.png", ["background", "brand-logo", "partner-logo"][slot]);
-                    let dest = self.root.join(&name);
-                    let result = std::fs::create_dir_all(dest.parent().unwrap())
-                        .map_err(|e| e.to_string())
-                        .and_then(|_| im.save(&dest).map_err(|e| e.to_string()));
-                    match result {
-                        Ok(()) => {
-                            match slot {
-                                0 => self.s.background = name,
-                                1 => self.s.logo = name,
-                                _ => self.s.logo2 = name,
-                            };
-                            self.show_image(ctx, slot, &im);
-                            self.status = t("이미지를 적용했습니다").into();
-                        }
-                        Err(e) => self.status = tf!("이미지 저장 실패: {0}", e),
+    fn use_image(&mut self, ctx: &Context, slot: usize, chosen: &Path) {
+        match load_image(chosen) {
+            Ok(im) => {
+                let im = fit_within(im, side_for(slot));
+                let name = format!("assets/{}.png", ["background", "brand-logo", "partner-logo"][slot]);
+                let dest = self.root.join(&name);
+                let result = std::fs::create_dir_all(dest.parent().unwrap())
+                    .map_err(|e| e.to_string())
+                    .and_then(|_| im.save(&dest).map_err(|e| e.to_string()));
+                match result {
+                    Ok(()) => {
+                        match slot {
+                            0 => self.s.background = name,
+                            1 => self.s.logo = name,
+                            _ => self.s.logo2 = name,
+                        };
+                        self.show_image(ctx, slot, &im);
+                        self.status = t("이미지를 적용했습니다").into();
                     }
+                    Err(e) => self.status = tf!("이미지 저장 실패: {0}", e),
                 }
-                Err(e) => self.status = tf!("이미지 선택 실패: {0}", e),
             }
+            Err(e) => self.status = tf!("이미지 선택 실패: {0}", e),
+        }
+    }
+    /// A sound the person chose for the end, copied into `assets`.
+    fn use_sound(&mut self, chosen: &Path) {
+        let ext = chosen.extension().and_then(|s| s.to_str()).unwrap_or("wav");
+        let name = format!("assets/alert.{ext}");
+        let dst = self.root.join(&name);
+        let _ = std::fs::create_dir_all(dst.parent().unwrap());
+        match std::fs::copy(chosen, dst) {
+            Ok(_) => {
+                self.s.sound_file = name;
+                self.status = t("종료 알림음을 선택했습니다").into();
+            }
+            Err(e) => self.status = e.to_string(),
+        }
+    }
+    /// The setup file, made where the person chose. How it went is said in its window, or in the
+    /// status line when that window has been closed meanwhile.
+    fn make_setup(&mut self, out: PathBuf, with_settings: bool) {
+        let out = if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) { out } else { out.with_extension("exe") };
+        let text = serde_json::to_string_pretty(&self.s).unwrap();
+        match (setup::make_setup_here(&out, with_settings.then_some((text.as_str(), self.root.as_path()))), &mut self.packer) {
+            (Ok(_), packer) => {
+                if let Some(p) = packer {
+                    p.made = Some(out);
+                    p.error = None;
+                }
+                self.status = t("설치 파일을 만들었습니다").into();
+            }
+            (Err(e), Some(p)) => p.error = Some(e),
+            (Err(e), None) => self.status = e,
         }
     }
     fn save(&mut self) {
@@ -978,32 +1080,13 @@ impl Studio {
                         });
                     }
                     None => {
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), 42.0],
-                                Button::new(RichText::new(t("저장할 곳 고르고 만들기")).color(BG).strong()).fill(self.s.accent()).corner_radius(9),
-                            )
-                            .clicked()
-                        {
-                            if let Some(out) = rfd::FileDialog::new()
-                                .set_title(t("설치 파일을 저장할 곳"))
-                                .set_file_name(setup::SETUP_NAME)
-                                .add_filter(t("설치 파일"), &["exe"])
-                                .save_file()
-                            {
-                                let out =
-                                    if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) { out } else { out.with_extension("exe") };
-                                let text = serde_json::to_string_pretty(&self.s).unwrap();
-                                match setup::make_setup_here(&out, p.with_settings.then_some((text.as_str(), self.root.as_path()))) {
-                                    Ok(_) => {
-                                        p.made = Some(out);
-                                        p.error = None;
-                                        self.status = t("설치 파일을 만들었습니다").into();
-                                    }
-                                    Err(e) => p.error = Some(e),
-                                }
+                        let button =
+                            Button::new(RichText::new(t("저장할 곳 고르고 만들기")).color(BG).strong()).fill(self.s.accent()).corner_radius(9);
+                        ui.add_enabled_ui(self.asking.is_none(), |ui| {
+                            if ui.add_sized([ui.available_width(), 42.0], button).clicked() {
+                                self.ask(Wanted::SetupFile { with_settings: p.with_settings });
                             }
-                        }
+                        });
                     }
                 }
                 if let Some(e) = &p.error {
@@ -1106,7 +1189,7 @@ impl Studio {
                 ui.separator();
                 ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     match self.tab {
-                        0 => self.brand_settings(ui, ctx),
+                        0 => self.brand_settings(ui),
                         1 => self.time_settings(ui, ctx),
                         3 => self.screen_settings(ui, ctx),
                         SHORTCUT_TAB => self.shortcut_settings(ui, ctx),
@@ -1118,7 +1201,7 @@ impl Studio {
                 });
             });
     }
-    fn brand_settings(&mut self, ui: &mut Ui, ctx: &Context) {
+    fn brand_settings(&mut self, ui: &mut Ui) {
         field_label(ui, t("브랜드 이름"));
         ui.add(TextEdit::singleline(&mut self.s.brand).desired_width(f32::INFINITY).hint_text(t("브랜드 이름 입력")).char_limit(80));
         field_label(ui, t("행사명"));
@@ -1143,9 +1226,9 @@ impl Studio {
         });
         ui.add_space(7.0);
         field_label(ui, t("브랜드 로고"));
-        self.asset_row(ui, ctx, 1);
+        self.asset_row(ui, 1);
         field_label(ui, t("파트너 로고 (선택)"));
-        self.asset_row(ui, ctx, 2);
+        self.asset_row(ui, 2);
         if !self.s.logo.is_empty() || !self.s.logo2.is_empty() {
             let names = [t("왼쪽 위"), t("가운데 위"), t("오른쪽 위"), t("왼쪽 아래"), t("가운데 아래"), t("오른쪽 아래")];
             ComboBox::from_id_salt("logo_position").selected_text(names[self.s.logo_position]).show_ui(ui, |ui| {
@@ -1164,7 +1247,7 @@ impl Studio {
         }
         ui.add_space(6.0);
         field_label(ui, t("행사 배경 이미지"));
-        self.asset_row(ui, ctx, 0);
+        self.asset_row(ui, 0);
         ui.label(RichText::new(t("PNG · JPG · WebP · BMP / 최대 40MB")).color(MUTED).size(10.0));
         if !self.s.background.is_empty() {
             ui.horizontal(|ui| {
@@ -1216,20 +1299,8 @@ impl Studio {
                 if ui.button(t("소리 테스트")).clicked() {
                     self.sound(true);
                 }
-                if ui.button(t("알림음 선택")).clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter(t("오디오"), &["wav", "mp3"]).pick_file() {
-                        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("wav");
-                        let name = format!("assets/alert.{ext}");
-                        let dst = self.root.join(&name);
-                        let _ = std::fs::create_dir_all(dst.parent().unwrap());
-                        match std::fs::copy(p, dst) {
-                            Ok(_) => {
-                                self.s.sound_file = name;
-                                self.status = t("종료 알림음을 선택했습니다").into();
-                            }
-                            Err(e) => self.status = e.to_string(),
-                        }
-                    }
+                if ui.add_enabled(self.asking.is_none(), Button::new(t("알림음 선택"))).clicked() {
+                    self.ask(Wanted::Sound);
                 }
             });
             if !self.s.sound_file.is_empty() && ui.small_button(t("기본 알림음 복원")).clicked() {
@@ -1393,7 +1464,7 @@ impl Studio {
             self.status = t("변경한 시간은 초기화 후 적용됩니다").into();
         }
     }
-    fn asset_row(&mut self, ui: &mut Ui, ctx: &Context, slot: usize) {
+    fn asset_row(&mut self, ui: &mut Ui, slot: usize) {
         let name = match slot {
             0 => self.s.background.clone(),
             1 => self.s.logo.clone(),
@@ -1409,8 +1480,9 @@ impl Studio {
                 } else {
                     ui.label(RichText::new("＋").size(21.0).color(MUTED));
                 }
-                if ui.button(if name.is_empty() { t("이미지 선택") } else { t("이미지 변경") }).clicked() {
-                    self.pick_image(ctx, slot);
+                let label = if name.is_empty() { t("이미지 선택") } else { t("이미지 변경") };
+                if ui.add_enabled(self.asking.is_none(), Button::new(label)).clicked() {
+                    self.ask(Wanted::Picture(slot));
                 }
                 if !name.is_empty() && ui.small_button(t("제거")).clicked() {
                     match slot {
@@ -1491,7 +1563,7 @@ impl Studio {
         self.shortcut_keys(ctx, None);
         let escape = ctx.input(|i| i.key_pressed(Key::Escape));
         if self.overlay {
-            // app.js KEYS: S, F2 and Esc go back to the editor.
+            // app.js KEYS: S, F2 and Esc go back to the editor (none of them can be given to an action).
             if escape || ctx.input(|i| i.key_pressed(Key::S) || i.key_pressed(Key::F2)) {
                 self.leave_floating(ctx);
             }
@@ -2372,6 +2444,8 @@ impl eframe::App for Studio {
             });
         }
         self.screen_windows(ctx);
+        self.open_dialog(frame);
+        self.take_answer(ctx);
         // What is saved of the output screens: the formats of the ones that are open.
         let open: Vec<Format> = self.screens.iter().map(|s| s.format).collect();
         if open != self.s.screens {
