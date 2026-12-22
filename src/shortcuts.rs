@@ -244,7 +244,7 @@ fn key_mark(key: Key) -> &'static str {
 pub(super) enum Reserved {
     /// The system or the window already uses it (Alt+F4, Alt+Tab, Cmd+Q…).
     System,
-    /// The program itself uses it and it cannot move (Esc, Tab, F2).
+    /// The program itself uses it and it cannot move (Esc, Tab, F2, S).
     Fixed,
     /// Text editing uses it (copy, paste, undo…).
     Editing,
@@ -254,7 +254,7 @@ impl Reserved {
     pub fn message(self) -> &'static str {
         match self {
             Reserved::System => t("운영체제나 창 관리에서 쓰는 키라서 지정할 수 없습니다"),
-            Reserved::Fixed => t("프로그램에서 고정으로 쓰는 키입니다 (Esc 돌아가기 · Tab 이동 · F2 편집 화면)"),
+            Reserved::Fixed => t("프로그램에서 고정으로 쓰는 키입니다 (Esc 돌아가기 · Tab 이동 · F2 / S 편집 화면)"),
             Reserved::Editing => t("복사 · 붙여넣기 · 실행 취소에 쓰는 조합이라 지정할 수 없습니다"),
         }
     }
@@ -265,6 +265,7 @@ pub(super) fn reserved(b: &Binding) -> Option<Reserved> {
     let command = b.ctrl || b.cmd;
     match b.key {
         Key::Escape | Key::F2 => return Some(Reserved::Fixed),
+        Key::S if *b == Binding::new(Key::S) => return Some(Reserved::Fixed),
         Key::Tab if !b.ctrl && !b.alt && !b.cmd => return Some(Reserved::Fixed),
         Key::Tab | Key::F4 if b.alt || command => return Some(Reserved::System),
         Key::Delete if b.ctrl && b.alt => return Some(Reserved::System),
@@ -501,6 +502,7 @@ mod tests {
         assert_eq!(reserved(&Binding::new(Key::Escape)), Some(Reserved::Fixed));
         assert_eq!(reserved(&Binding::new(Key::F2)), Some(Reserved::Fixed));
         assert_eq!(reserved(&Binding::new(Key::Tab)), Some(Reserved::Fixed));
+        assert_eq!(reserved(&Binding::new(Key::S)), Some(Reserved::Fixed), "back from the floating timer");
         assert_eq!(reserved(&with(Key::F4, false, true, false)), Some(Reserved::System));
         assert_eq!(reserved(&with(Key::Tab, false, true, false)), Some(Reserved::System));
         assert_eq!(reserved(&with(Key::Tab, true, false, false)), Some(Reserved::System));
@@ -514,11 +516,21 @@ mod tests {
             Binding::new(Key::Space),
             Binding::new(Key::F11),
             Binding { ctrl: true, shift: true, ..Binding::new(Key::T) },
+            Binding { ctrl: true, shift: true, ..Binding::new(Key::S) },
             with(Key::Space, true, true, false),
             with(Key::F4, false, false, false),
         ] {
             assert_eq!(reserved(&b), None, "{b:?}");
         }
+    }
+
+    #[test]
+    fn a_saved_key_that_can_no_longer_be_given_goes_back_to_the_default() {
+        // S, which leaves the floating timer, could be given to an action before.
+        let mut s = Shortcuts { custom: [("reset".to_string(), "S".to_string())].into(), ..Default::default() };
+        assert_eq!(s.binding(Action::Reset), Some(Binding::new(Key::S)));
+        s.normalize();
+        assert_eq!(s, Shortcuts::default());
     }
 
     #[test]

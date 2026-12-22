@@ -63,6 +63,79 @@ fn a_picture_is_read_by_what_is_in_it_not_by_its_name() {
         assert_eq!((decoded.dimensions(), decoded.get_pixel(3, 3).0), ((12, 6), [132, 226, 190, 128]), "{name}");
     }
 }
+/// A file dialog that answers when the test says so.
+#[derive(Clone, Default)]
+struct Dialog(Arc<std::sync::Mutex<DialogState>>);
+#[derive(Default)]
+struct DialogState {
+    /// `Some(None)`: closed without a choice.
+    answer: Option<Option<PathBuf>>,
+    waker: Option<std::task::Waker>,
+}
+impl Dialog {
+    fn answer(&self, chosen: Option<PathBuf>) {
+        let mut state = self.0.lock().unwrap();
+        state.answer = Some(chosen);
+        state.waker.take().expect("the program waits for the answer").wake();
+    }
+}
+impl Future for Dialog {
+    type Output = Option<PathBuf>;
+    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        let mut state = self.0.lock().unwrap();
+        state.waker = Some(cx.waker().clone());
+        state.answer.take().map_or(Poll::Pending, Poll::Ready)
+    }
+}
+#[test]
+fn the_program_goes_on_while_a_file_dialog_is_open() {
+    let ctx = Context::default();
+    let root = fixture("dialog-test");
+    let picture = root.join("chosen.png");
+    image::RgbaImage::from_pixel(12, 6, image::Rgba([132, 226, 190, 255])).save(&picture).unwrap();
+    let mut app = Studio::bare(Settings::default(), root, None);
+    app.frames = SETTLE_FRAMES;
+    app.activity = Instant::now() - Duration::from_secs(10);
+    assert_eq!(app.next_frame_in(), None);
+    let redraws = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = redraws.clone();
+    ctx.set_request_repaint_callback(move |info| {
+        assert_eq!(info.viewport_id, ViewportId::ROOT);
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let open = |app: &mut Studio, wanted| {
+        app.ask(wanted);
+        let dialog = Dialog::default();
+        app.asking.as_mut().unwrap().answer = Some(Box::pin(dialog.clone()));
+        dialog
+    };
+    let dialog = open(&mut app, Wanted::Picture(1));
+    let before = redraws.load(std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..3 {
+        app.take_answer(&ctx);
+        assert!(app.asking.is_some() && app.s.logo.is_empty(), "still open");
+    }
+    assert!(app.next_frame_in().is_some_and(|wait| wait <= Duration::from_secs_f64(ANSWER_POLL) + FRAME_LATE));
+    // Another one cannot be opened over it.
+    app.ask(Wanted::Sound);
+    assert_eq!(app.asking.as_ref().unwrap().wanted, Wanted::Picture(1));
+    assert_eq!(redraws.load(std::sync::atomic::Ordering::SeqCst), before);
+    // The answer has the window drawn again, from whichever thread it comes.
+    std::thread::scope(|s| s.spawn(|| dialog.answer(Some(picture.clone()))).join().unwrap());
+    assert!(redraws.load(std::sync::atomic::Ordering::SeqCst) > before);
+    app.take_answer(&ctx);
+    assert!(app.asking.is_none());
+    assert_eq!((app.s.logo.as_str(), app.s.background.as_str()), ("assets/brand-logo.png", ""));
+    assert!(app.root.join(&app.s.logo).is_file());
+    // Closed without a choice: nothing changes, and the next one can be opened.
+    let as_it_was = serde_json::to_string(&app.s).unwrap();
+    let dialog = open(&mut app, Wanted::Sound);
+    app.take_answer(&ctx);
+    dialog.answer(None);
+    app.take_answer(&ctx);
+    assert!(app.asking.is_none());
+    assert_eq!(serde_json::to_string(&app.s).unwrap(), as_it_was);
+}
 #[test]
 fn settings_atomic_save_and_backup() {
     let root = fixture("settings-test");
