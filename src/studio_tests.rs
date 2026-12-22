@@ -51,6 +51,19 @@ fn invalid_image_rejected() {
     assert!(load_image(&path).is_err());
 }
 #[test]
+fn a_picture_is_read_by_what_is_in_it_not_by_its_name() {
+    let root = fixture("image-test");
+    // A PNG that was given another kind's name, as pictures saved from the web often are.
+    let png = root.join("named.png");
+    image::RgbaImage::from_pixel(12, 6, image::Rgba([132, 226, 190, 128])).save(&png).unwrap();
+    for name in ["named.jpg", "named.webp", "named"] {
+        let path = root.join(name);
+        std::fs::copy(&png, &path).unwrap();
+        let decoded = load_image(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((decoded.dimensions(), decoded.get_pixel(3, 3).0), ((12, 6), [132, 226, 190, 128]), "{name}");
+    }
+}
+#[test]
 fn settings_atomic_save_and_backup() {
     let root = fixture("settings-test");
     let mut app = Studio::bare(Settings::default(), root.clone(), None);
@@ -151,6 +164,46 @@ fn without_a_readable_backup_or_without_settings_it_is_a_first_start() {
     std::fs::write(root.join("settings.json"), r#"{"volume":3.0,"logo_position":88}"#).unwrap();
     let (s, _) = load_settings(&root);
     assert_eq!((s.volume, s.logo_position), (1.0, 5));
+}
+// The alarm: for a running timer that reaches the warning or the end, not for a time that is being set.
+#[test]
+fn the_alarm_is_for_a_running_timer_that_moves_on() {
+    let mut app = Studio::bare(Settings::default(), fixture("alarm-test"), None);
+    app.s.warning = 60.0;
+    let (warning, end) = (Some(false), Some(true));
+    // Puts the running timer at so many seconds.
+    fn at(app: &mut Studio, seconds: f64) -> Option<bool> {
+        app.clock.accumulated = seconds;
+        app.clock.started = Some(app.now());
+        app.crossed()
+    }
+    assert_eq!(at(&mut app, 0.0), None);
+    assert_eq!(at(&mut app, 240.0), warning);
+    assert_eq!(app.crossed(), None, "once");
+    assert_eq!(at(&mut app, 300.0), end);
+    assert_eq!(at(&mut app, 301.0), None, "overtime goes on from the end that was already told");
+    // Time given to a timer that is over: back to the end, or to the last minute. That is no new alarm.
+    assert_eq!(at(&mut app, 305.0), None);
+    app.adjust(5.0);
+    assert_eq!((app.crossed(), app.prior_phase), (None, Phase::End));
+    app.adjust(10.0);
+    assert_eq!((app.crossed(), app.prior_phase), (None, Phase::Warning));
+    assert_eq!(at(&mut app, 315.0), end, "the new end is told again");
+    // A window that was not drawn for a while still tells the end.
+    app.reset();
+    assert_eq!(at(&mut app, 400.0), end);
+    // A timer that is not running: setting its time to nothing is not the end of a presentation.
+    app.reset();
+    app.adjust(-app.clock.duration);
+    assert_eq!((app.clock.duration, app.crossed()), (0.0, None));
+    app.s.duration = 300.0;
+    app.reset();
+    at(&mut app, 100.0);
+    app.toggle();
+    app.adjust(-170.0);
+    assert_eq!((app.crossed(), app.prior_phase), (None, Phase::Warning), "stopped at 1:40 of now 2:10");
+    app.adjust(-60.0);
+    assert_eq!((app.crossed(), app.prior_phase), (None, Phase::End));
 }
 // How often the window is drawn again: only when what it shows changes, not 60 times a second throughout.
 fn rested(root: &str) -> Studio {
@@ -1019,6 +1072,65 @@ fn shortcuts_can_be_switched_off_and_do_not_fire_while_typing() {
     assert_eq!(app.s.shortcuts.assign(Action::Reset, f6), Assign::Set);
     key_frame(&ctx, &mut app, &[f6], None);
     assert!(app.confirm_reset || !app.clock.running());
+}
+#[test]
+fn a_text_box_scrolled_out_of_sight_keeps_its_keys() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    install_fonts(&ctx, Lang::Ko, false);
+    let mut app = Studio::bare(Settings::default(), fixture("typing-test"), None);
+    app.s.brand = "브랜드".into();
+    // The settings panel in a low window, so that it scrolls.
+    let mut frame = |events: Vec<Event>| {
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 300.0)));
+        let mut typing = false;
+        let out = ctx.run(RawInput { screen_rect, events, ..Default::default() }, |ctx| {
+            app.inspector(ctx);
+            typing = text_box_has_keyboard(ctx);
+        });
+        (typing, out)
+    };
+    frame(vec![]);
+    let (typing, out) = frame(vec![]);
+    assert!(!typing);
+    let at = spot(&out, |n| n.role() == egui::accesskit::Role::TextInput && n.value() == Some("브랜드")).expect("the brand's text box is drawn");
+    frame(vec![Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+    }
+    assert!(frame(vec![]).0, "a click gives the text box the keyboard");
+    frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -2000.0), modifiers: Modifiers::NONE }]);
+    for _ in 0..30 {
+        frame(vec![]);
+    }
+    let (typing, out) = frame(vec![Event::Text("!".into())]);
+    assert!(out.platform_output.ime.is_none(), "the text box is out of sight");
+    assert!(typing, "and still takes what is typed");
+    // A click elsewhere takes the keyboard away from it.
+    let away = pos2(at.x, 290.0);
+    frame(vec![Event::PointerMoved(away)]);
+    for pressed in [true, false] {
+        frame(vec![Event::PointerButton { pos: away, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+    }
+    assert!(!frame(vec![]).0);
+    assert!(app.s.brand.contains('!'), "typed while out of sight: {}", app.s.brand);
+}
+#[test]
+fn copy_and_paste_keys_pressed_for_a_shortcut_are_refused_with_the_reason() {
+    let ctx = Context::default();
+    // The window hands these over as what they do, not as keys.
+    for event in [Event::Copy, Event::Cut, Event::Paste("글".into())] {
+        let mut app = Studio::bare(Settings::default(), fixture("shortcut-test"), None);
+        app.tab = SHORTCUT_TAB;
+        app.recording = Some(Action::Reset);
+        let _ = ctx.run(RawInput { events: vec![event.clone()], ..Default::default() }, |ctx| {
+            app.capture_recording(ctx);
+            assert!(ctx.input(|i| i.events.is_empty()), "{event:?} belongs to nothing else");
+        });
+        assert_eq!(app.recording, None, "{event:?}");
+        assert_eq!(app.shortcut_note, Some((shortcuts::Reserved::Editing.message().to_string(), true)), "{event:?}");
+        assert_eq!(app.s.shortcuts, Default::default(), "{event:?} changes nothing");
+    }
 }
 #[test]
 fn a_changed_key_works_and_the_old_one_does_not_and_the_hints_follow() {
