@@ -63,6 +63,37 @@ fn a_picture_is_read_by_what_is_in_it_not_by_its_name() {
         assert_eq!((decoded.dimensions(), decoded.get_pixel(3, 3).0), ((12, 6), [132, 226, 190, 128]), "{name}");
     }
 }
+#[test]
+fn a_photo_stands_the_way_its_camera_says() {
+    let root = fixture("image-test");
+    let path = root.join("phone.jpg");
+    // As a phone held upright saves it: lying on its side, with the top of the picture (red) at the left.
+    let lying = image::RgbImage::from_fn(64, 32, |x, _| image::Rgb(if x < 32 { [220, 20, 20] } else { [20, 20, 220] }));
+    lying.save(&path).unwrap();
+    assert_eq!(load_image(&path).unwrap().dimensions(), (64, 32), "without a note it stays as it is");
+    // The note, right behind the file's first two bytes: Exif with the one entry Orientation = 6, a quarter turn to the right.
+    let mut note = b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
+    note.extend(b"\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0");
+    let mut jpeg = std::fs::read(&path).unwrap();
+    jpeg.splice(2..2, note);
+    std::fs::write(&path, jpeg).unwrap();
+    let upright = load_image(&path).unwrap();
+    assert_eq!(upright.dimensions(), (32, 64));
+    let (top, bottom) = (upright.get_pixel(16, 8).0, upright.get_pixel(16, 56).0);
+    assert!(top[0] > 180 && top[2] < 60 && bottom[2] > 180 && bottom[0] < 60, "{top:?} {bottom:?}");
+}
+#[test]
+fn choosing_the_sound_in_use_again_keeps_it() {
+    let root = fixture("sound-test");
+    let chosen = root.join("bell.wav");
+    std::fs::write(&chosen, b"a sound").unwrap();
+    let mut app = Studio::bare(Settings::default(), root.clone(), None);
+    app.use_sound(&chosen);
+    assert_eq!(app.s.sound_file, "assets/alert.wav");
+    let kept = root.join(&app.s.sound_file);
+    app.use_sound(&kept);
+    assert_eq!(std::fs::read(&kept).unwrap(), b"a sound");
+}
 /// A file dialog that answers when the test says so.
 #[derive(Clone, Default)]
 struct Dialog(Arc<std::sync::Mutex<DialogState>>);

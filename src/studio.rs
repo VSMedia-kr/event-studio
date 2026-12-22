@@ -16,6 +16,7 @@ use crate::setup;
 use crate::timer::{self, Clock, Phase};
 use crate::win;
 use eframe::egui::{self, *};
+use image::ImageDecoder;
 use screens::{Format, Screen, MAX_SCREENS};
 use serde::{Deserialize, Serialize};
 use shortcuts::{Action, Assign, Recorded, Shortcuts};
@@ -416,20 +417,24 @@ fn load_settings(root: &Path) -> (Settings, Option<String>) {
 fn text_box_has_keyboard(ctx: &Context) -> bool {
     ctx.memory(|m| m.focused()).is_some_and(|id| TextEdit::load_state(ctx, id).is_some())
 }
-/// Opens a picture as the kind its content says it is; the name of a file from the web is often wrong.
-fn open_image(path: &Path) -> Result<image::ImageReader<std::io::BufReader<std::fs::File>>, String> {
-    image::ImageReader::open(path).and_then(|r| r.with_guessed_format()).map_err(|e| e.to_string())
-}
 fn load_image(path: &Path) -> Result<image::RgbaImage, String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.len() > 40 * 1024 * 1024 {
         return Err(t("이미지는 40MB 이하로 선택해주세요.").into());
     }
-    let dims = open_image(path)?.into_dimensions().map_err(|e| e.to_string())?;
+    // The kind of picture is what its content says; the name of a file from the web is often wrong.
+    let reader = image::ImageReader::open(path).and_then(|r| r.with_guessed_format()).map_err(|e| e.to_string())?;
+    let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    let dims = decoder.dimensions();
     if dims.0 > 8192 || dims.1 > 8192 {
         return Err(t("이미지는 가로·세로 8192px 이하로 선택해주세요.").into());
     }
-    open_image(path)?.decode().map(|i| i.to_rgba8()).map_err(|e| e.to_string())
+    // A phone saves a photo the way its sensor lay and notes which way is up (Exif). A note that
+    // cannot be read is no reason to refuse the picture.
+    let up = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut im = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    im.apply_orientation(up);
+    Ok(im.to_rgba8())
 }
 /// The longest side a picture is kept at. A background fills a 4K screen at 3840; a logo, drawn at
 /// most about a thousand pixels wide (at 300 % on such a screen), has room to spare at 2048. A
@@ -863,8 +868,10 @@ impl Studio {
         let name = format!("assets/alert.{ext}");
         let dst = self.root.join(&name);
         let _ = std::fs::create_dir_all(dst.parent().unwrap());
-        match std::fs::copy(chosen, dst) {
-            Ok(_) => {
+        // (Read whole before it is written: `fs::copy` empties a file that is copied onto itself, as when
+        // the sound in use is chosen again, and would make the copy read-only when the original is.)
+        match std::fs::read(chosen).and_then(|sound| std::fs::write(dst, sound)) {
+            Ok(()) => {
                 self.s.sound_file = name;
                 self.status = t("종료 알림음을 선택했습니다").into();
             }
