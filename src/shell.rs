@@ -44,6 +44,7 @@ mod imp {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
+    use std::sync::{Mutex, PoisonError};
     use windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR};
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
@@ -172,8 +173,15 @@ mod imp {
         Ok(Object(out))
     }
 
+    /// One shortcut at a time. Giving a link its target makes the shell read the path, and the shell
+    /// sets itself up while it does; two threads doing that together can end the whole program
+    /// (an error raised inside Windows' own code, which nothing here could catch).
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
     /// Runs `work` on a thread of its own with COM set up, whatever the calling thread has.
     fn with_com<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+        // (The lock guards no data, so one left behind by a panic is as good as any.)
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
         std::thread::spawn(move || {
             check(unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as _) }, t("COM 준비"))?;
             let out = work();
@@ -315,6 +323,29 @@ mod tests {
         assert!(std::fs::metadata(&at).unwrap().len() > 100);
         assert_eq!(link_target(&at).unwrap(), target);
         assert!(link_target(&dir.join("없는 파일.lnk")).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shortcuts_can_be_made_from_several_threads_at_once() {
+        let dir = long_path(&std::env::temp_dir()).join(format!("EventStudio-link-threads-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let (dir, start) = (&dir, &start);
+                s.spawn(move || {
+                    let target = dir.join(format!("{i}.exe"));
+                    std::fs::write(&target, b"x").unwrap();
+                    let at = dir.join(format!("{i}.lnk"));
+                    start.wait();
+                    for _ in 0..5 {
+                        write_link(&at, &Link { target: &target, arguments: "", start_in: dir, note: "" }).unwrap();
+                        assert_eq!(link_target(&at).unwrap(), target);
+                    }
+                });
+            }
+        });
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

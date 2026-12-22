@@ -410,10 +410,19 @@ pub(super) enum Recorded {
 }
 
 pub(super) fn record(events: &[Event]) -> Recorded {
+    // The keys that copy, cut and paste come as what they do and not as keys: they are recorded as
+    // the usual ones, which `reserved` then refuses with the reason.
+    let editing = |key| Recorded::Key(Binding { ctrl: true, ..Binding::new(key) });
     for e in events {
-        if let Event::Key { key, pressed: true, modifiers, .. } = e {
-            let b = Binding::from_event(*modifiers, *key);
-            return if b == Binding::new(Key::Escape) { Recorded::Cancelled } else { Recorded::Key(b) };
+        match e {
+            Event::Key { key, pressed: true, modifiers, .. } => {
+                let b = Binding::from_event(*modifiers, *key);
+                return if b == Binding::new(Key::Escape) { Recorded::Cancelled } else { Recorded::Key(b) };
+            }
+            Event::Copy => return editing(Key::C),
+            Event::Cut => return editing(Key::X),
+            Event::Paste(_) => return editing(Key::V),
+            _ => {}
         }
     }
     Recorded::Waiting

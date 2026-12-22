@@ -269,7 +269,7 @@ struct Studio {
     recording: Option<Action>,
     /// What the 단축키 tab says about the last key given (and whether it was refused).
     shortcut_note: Option<(String, bool)>,
-    /// A text box had the keyboard when the last frame ended: no shortcut fires while it has.
+    /// A text box has the keyboard: no shortcut fires while it has.
     typing: bool,
     /// The keys shown in the hover buttons' tooltips.
     hints: controls::Hints,
@@ -381,16 +381,24 @@ fn load_settings(root: &Path) -> (Settings, Option<String>) {
     s.migrate();
     (s, warning)
 }
+/// Does a text box have the keyboard? One that is scrolled out of sight still takes what is typed.
+fn text_box_has_keyboard(ctx: &Context) -> bool {
+    ctx.memory(|m| m.focused()).is_some_and(|id| TextEdit::load_state(ctx, id).is_some())
+}
+/// Opens a picture as the kind its content says it is; the name of a file from the web is often wrong.
+fn open_image(path: &Path) -> Result<image::ImageReader<std::io::BufReader<std::fs::File>>, String> {
+    image::ImageReader::open(path).and_then(|r| r.with_guessed_format()).map_err(|e| e.to_string())
+}
 fn load_image(path: &Path) -> Result<image::RgbaImage, String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.len() > 40 * 1024 * 1024 {
         return Err(t("이미지는 40MB 이하로 선택해주세요.").into());
     }
-    let dims = image::image_dimensions(path).map_err(|e| e.to_string())?;
+    let dims = open_image(path)?.into_dimensions().map_err(|e| e.to_string())?;
     if dims.0 > 8192 || dims.1 > 8192 {
         return Err(t("이미지는 가로·세로 8192px 이하로 선택해주세요.").into());
     }
-    image::open(path).map(|i| i.to_rgba8()).map_err(|e| e.to_string())
+    open_image(path)?.decode().map(|i| i.to_rgba8()).map_err(|e| e.to_string())
 }
 /// The longest side a picture is kept at. A background fills a 4K screen at 3840; a logo, drawn at
 /// most about a thousand pixels wide (at 300 % on such a screen), has room to spare at 2048. A
@@ -866,6 +874,19 @@ impl Studio {
             controls::Cmd::Editor => self.leave_floating(ctx),
             controls::Cmd::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
         }
+    }
+    /// Follows the timer into its next phase. `Some` when that calls for the alarm: `false` the warning,
+    /// `true` the end. Only a running timer that moves on has one (as in 1.1.0), so setting the time of a
+    /// timer that stands still, or giving time to one that is over, makes no sound.
+    fn crossed(&mut self) -> Option<bool> {
+        let phase = self.clock.view(self.now(), self.s.warning, self.s.count_up, self.s.overtime, self.s.seconds_only).phase;
+        let before = std::mem::replace(&mut self.prior_phase, phase);
+        let rank = |p| match p {
+            Phase::Ready | Phase::Running => 0,
+            Phase::Warning => 1,
+            Phase::End | Phase::Over => 2,
+        };
+        (self.clock.running() && rank(phase) > rank(before)).then(|| rank(phase) == 2)
     }
     fn sound(&self, end: bool) {
         if self.s.sound && self.shot.is_none() {
@@ -1651,7 +1672,7 @@ impl Studio {
                 self.give_key(action, b);
             }
         }
-        ctx.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Key { .. })));
+        ctx.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Key { .. } | Event::Copy | Event::Cut | Event::Paste(_))));
     }
     /// Gives a recorded key to an action and says how that went.
     fn give_key(&mut self, action: Action, b: shortcuts::Binding) {
@@ -2301,20 +2322,16 @@ impl eframe::App for Studio {
         if self.auto_back.is_some_and(|at| self.frames == at) {
             self.leave_floating(ctx);
         }
+        self.typing = text_box_has_keyboard(ctx);
         self.keys(ctx);
         if self.s.qna_enabled {
             self.clock.auto_qna(self.s.qna_duration, self.now());
         }
-        let phase = self.clock.view(self.now(), self.s.warning, self.s.count_up, self.s.overtime, self.s.seconds_only).phase;
-        if phase != self.prior_phase {
-            if phase == Phase::Warning {
-                self.sound(false);
-            }
-            if phase == Phase::End || (phase == Phase::Over && self.prior_phase != Phase::End) {
-                self.sound(true);
+        if let Some(end) = self.crossed() {
+            self.sound(end);
+            if end {
                 self.flash_since = Some(Instant::now());
             }
-            self.prior_phase = phase;
         }
         if self.overlay {
             self.floating(ctx);
@@ -2383,8 +2400,6 @@ impl eframe::App for Studio {
             eprintln!("Screenshot timeout");
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
-        // Did a text box have the keyboard? (Only a text box asks the system's input method for a place: next frame's shortcuts wait for it.)
-        self.typing = ctx.output(|o| o.ime.is_some());
         if let Some(wait) = self.next_frame_in() {
             ctx.request_repaint_after(wait);
         }
